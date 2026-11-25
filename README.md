@@ -17,7 +17,7 @@ CSV или Google Sheets.
 ## Быстрая локальная установка
 
 ```bash
-git clone https://github.com/OWNER/field-research-skill.git
+git clone https://github.com/Ilia4/field-research-skill.git
 cd field-research-skill
 ./install.sh --platform hermes --yes
 # или
@@ -25,8 +25,6 @@ cd field-research-skill
 
 field-research doctor
 ```
-
-До публикации замените `OWNER/field-research-skill` на фактический адрес репозитория.
 
 По умолчанию устанавливается поддержка Google Sheets (`google-auth` и `requests`) в отдельное окружение. Чтобы
 оставить только XLSX/CSV: `./install.sh --platform ... --no-google --yes`.
@@ -38,7 +36,7 @@ field-research doctor
 
 Пользователь сможет отправить агенту один запрос:
 
-> Установи скилл из `https://github.com/OWNER/field-research-skill`. Сначала скачай репозиторий во временный каталог,
+> Установи скилл из `https://github.com/Ilia4/field-research-skill`. Сначала скачай репозиторий во временный каталог,
 > проверь `README.md`, `SKILL.md`, `SECURITY.md` и установочные скрипты. Определи Hermes или OpenClaw, покажи план
 > изменений, затем после моего разрешения запусти `./install.sh --platform <platform> --yes`. Не меняй токены,
 > каналы, OAuth и approval policy. После установки выполни `field-research doctor` и офлайн-самотест.
