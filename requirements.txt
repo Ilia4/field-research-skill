@@ -1,0 +1,2 @@
+# Core collection, SQLite, quote verification, CSV and XLSX use only Python's standard library.
+# Optional Google Sheets dependencies are in requirements-google.txt.
