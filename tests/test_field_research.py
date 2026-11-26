@@ -10,6 +10,7 @@ import importlib.util
 import io
 import os
 import socket
+import sqlite3
 import struct
 import threading
 import urllib.error
@@ -245,12 +246,19 @@ class DirectoryTests(Base):
     def test_export_uses_the_contact_that_actually_passed_verification(self):
         self.fact(1, "phone", "+7 (8442) 74-23-59", "https://volgograd.kitabi.ru/firms/vdpmes",
                   "Телефон: +7 (8442) 74-23-59")
-        self.run_fr("add", 1, "Волго-Донское ПМЭС", "--type", "ПМЭС", "--site", "https://other.example")
+        # The identity-safe `add` command deliberately refuses to overwrite an
+        # existing object's site. This test is about contact selection, so model
+        # the already-confirmed official site directly in the fixture.
+        conn = fr.connect()
+        conn.execute("UPDATE companies SET site='https://other.example' WHERE id=1")
+        conn.commit(); conn.close()
         self.read("https://other.example/about", 1)
         self.fact(1, "phone", "+7 999 111-22-33", "https://other.example/about", "+7 999 111-22-33")
         self.fact(1, "website", "https://other.example", "https://other.example/about", "О компании Другая")
         conn = fr.connect()
         self.addCleanup(conn.close)
+        conn.execute("UPDATE facts SET ownership_verified=1 WHERE company_id=1 AND url='https://other.example/about' AND field='phone'")
+        conn.commit()
         task = fr.task_row(conn, 1)
         company = conn.execute("SELECT * FROM companies WHERE id=1").fetchone()
         value, source = fr.best_fact(conn, task, company, "phone", fr.fact_groups(conn, 1))
@@ -441,6 +449,11 @@ class OutputTests(Base):
         self.fact(1, "phone", "+7 495 123-45-67", "https://www.mosenergo.ru/hpp-8/", "Телефон станции: +7 495 123-45-67")
         self.run_fr("read", 1, "https://www.mosenergo.ru/hpp-9/", "--company", 2)
         self.fact(2, "phone", "+7 495 765-43-21", "https://www.mosenergo.ru/hpp-9/", "Телефон станции: +7 495 765-43-21")
+        # This class tests export transport/formula safety, not ownership. Mark
+        # its deliberately synthetic names as bound to their fixture pages.
+        conn = fr.connect()
+        conn.execute("UPDATE facts SET ownership_verified=1 WHERE task_id=1 AND field='phone'")
+        conn.commit(); conn.close()
 
     def test_csv_is_excel_friendly_and_formula_safe(self):
         out = self.run_fr("export", 1, "--format", "csv")
@@ -701,7 +714,7 @@ class BackgroundRunTests(Base):
         self.run_fr("read", 2, "https://www.mosenergo.ru/contacts/", "--company", 1)
         self.fact_in(2, 1, "+7 495 957-19-57", "https://www.mosenergo.ru/contacts/")
         self.fact_in(2, 2, "+7 495 957-19-57", "https://www.mosenergo.ru/contacts/")  # shared with the first: both wait
-        self.run_fr("add", 2, "Свой", "--type", "T", "--site", "https://www.mosenergo.ru")
+        self.run_fr("add", 2, "ТЭЦ-8 Свой", "--type", "T", "--site", "https://www.mosenergo.ru")
         self.run_fr("read", 2, "https://www.mosenergo.ru/hpp-8/", "--company", 3)
         self.fact_in(2, 3, "+7 495 123-45-67", "https://www.mosenergo.ru/hpp-8/", "Телефон станции: +7 495 123-45-67")
         task, done, finished = fr.snapshot(2)
@@ -750,6 +763,130 @@ class FetchStrategyTests(Base):
     def test_a_contacts_page_with_a_phone_stays_on_http(self):
         with self.http("Контакты компании. Телефон +7 495 123-45-67. " * 20):
             self.assertEqual(fr.fetch_page("https://x.example/contacts")[2], "http")
+
+
+class ObjectBindingTests(Base):
+    URL = "https://operator.example/branches"
+    CARD13 = "Филиал №13. Адрес: Казань, улица Первая, 13. Телефон: +7 843 200-13-13."
+    CARD26 = "Филиал №26. Адрес: Казань, улица Вторая, 26. E-mail: branch26@example.ru."
+
+    def setUp(self):
+        super().setUp()
+        PAGES[self.URL] = self.CARD13 + " " + self.CARD26 + " Общий телефон оператора: +7 843 200-00-00. " + "padding " * 30
+        self.addCleanup(PAGES.pop, self.URL, None)
+        self.run_fr("new", "филиалы", "--target", 1, "--required", "name,type,phone", "--entity-mode", "branch")
+        self.run_fr("add", 1, "Библиотека-филиал 13", "--type", "библиотека", "--site", "https://operator.example",
+                    "--operator-id", "operator.example", "--address", "Казань, улица Первая, 13")
+        self.read(self.URL, 1)
+        self.run_fr("fact", 1, 1, "--field", "address", "--value", "Казань, улица Первая, 13",
+                    "--url", self.URL, "--quote", "Адрес: Казань, улица Первая, 13")
+
+    def contact(self, field, value, quote, fragment, scope="branch"):
+        return self.run_fr("fact", 1, 1, "--field", field, "--value", value, "--url", self.URL,
+                           "--quote", quote, "--fragment", fragment, "--scope", scope)
+
+    def test_contact_is_bound_to_the_correct_card_not_a_neighbour_or_footer(self):
+        good = self.contact("phone", "+7 843 200-13-13", "Телефон: +7 843 200-13-13", self.CARD13)
+        neighbour = self.contact("email", "branch26@example.ru", "E-mail: branch26@example.ru", self.CARD26)
+        footer = self.contact("phone", "+7 843 200-00-00", "Общий телефон оператора: +7 843 200-00-00",
+                              "Общий телефон оператора: +7 843 200-00-00.", "footer")
+        self.assertIn("VERIFIED quote and object binding", good)
+        self.assertIn("ownership NOT verified", neighbour)
+        self.assertIn("scope is footer", footer)
+
+    def test_phone_digits_cannot_be_assembled_from_separate_numbers(self):
+        bad_quote = "Код: +7 843. Номер заявки: 200-13-13"
+        PAGES[self.URL] += " " + bad_quote
+        self.run_fr("read", 1, self.URL, "--company", 1, "--refresh")
+        out = self.contact("phone", "+7 843 200-13-13", bad_quote, self.CARD13 + " " + bad_quote)
+        self.assertIn("one complete phone token", out)
+
+    def test_review_pack_uses_saved_snapshot_and_shows_scope(self):
+        self.contact("phone", "+7 843 200-13-13", "Телефон: +7 843 200-13-13", self.CARD13)
+        out = self.run_fr("review-pack", 1, "--company", 1)
+        self.assertIn("snapshot=", out)
+        self.assertIn("sha256=", out)
+        self.assertIn("scope=branch", out)
+        self.assertIn("Филиал №13", out)
+
+
+class SnapshotReuseAndIdentityTests(Base):
+    URL = "https://reuse.example/card"
+
+    def setUp(self):
+        super().setUp()
+        PAGES[self.URL] = "Карточка объекта. Телефон +7 999 111-22-33. " + "padding " * 30
+        self.addCleanup(PAGES.pop, self.URL, None)
+
+    def test_snapshot_is_reused_across_tasks_and_refresh_creates_a_new_version(self):
+        calls = []
+        original = fr.fetch_page
+        with patch.object(fr, "fetch_page", lambda url: calls.append(url) or original(url)):
+            self.run_fr("new", "one", "--target", 1)
+            self.run_fr("read", 1, self.URL)
+            self.run_fr("new", "two", "--target", 1)
+            cached = self.run_fr("read", 2, self.URL)
+            self.assertEqual(len(calls), 1)
+            self.assertIn("cache:http", cached)
+            conn = fr.connect()
+            first = conn.execute("SELECT snapshot_id FROM pages WHERE task_id=1").fetchone()[0]
+            second = conn.execute("SELECT snapshot_id FROM pages WHERE task_id=2").fetchone()[0]
+            conn.close()
+            self.assertEqual(first, second)
+            PAGES[self.URL] += " Изменено."
+            self.run_fr("read", 2, self.URL, "--refresh")
+            conn = fr.connect()
+            refreshed = conn.execute("SELECT snapshot_id FROM pages WHERE task_id=2").fetchone()[0]
+            old = conn.execute("SELECT snapshot_id FROM pages WHERE task_id=1").fetchone()[0]
+            conn.close()
+        self.assertEqual(len(calls), 2)
+        self.assertNotEqual(refreshed, old)
+
+    def test_same_name_branches_are_separate_and_stable_keys_are_idempotent(self):
+        self.run_fr("new", "branches", "--target", 2, "--entity-mode", "branch")
+        self.run_fr("add", 1, "Филиал №13", "--type", "branch", "--site", "https://directory.example",
+                    "--operator-id", "bank-a", "--address", "Казань, А, 1")
+        self.run_fr("add", 1, "Филиал №13", "--type", "branch", "--site", "https://directory.example",
+                    "--operator-id", "bank-b", "--address", "Казань, А, 1")
+        self.run_fr("add", 1, "Филиал №13", "--type", "branch", "--site", "https://directory.example",
+                    "--operator-id", "bank-a", "--address", "Казань, А, 1")
+        self.run_fr("add", 1, "Импорт", "--entity-key", "feed:42")
+        self.run_fr("add", 1, "Импорт", "--entity-key", "feed:42")
+        self.run_fr("new", "second campaign", "--target", 1, "--entity-mode", "branch")
+        reused = self.run_fr("add", 2, "Филиал №13", "--type", "branch", "--site", "https://bank-a.example",
+                             "--operator-id", "bank-a", "--address", "Казань, А, 1")
+        conn = fr.connect()
+        self.assertEqual(conn.execute("SELECT count(*) FROM companies WHERE task_id=1").fetchone()[0], 3)
+        operators = {row[0] for row in conn.execute("SELECT operator_id FROM companies WHERE task_id=1 AND operator_id<>''")}
+        linked = conn.execute("SELECT count(DISTINCT entity_id) FROM companies WHERE operator_id='bank-a'").fetchone()[0]
+        conn.close()
+        self.assertEqual(operators, {"bank-a", "bank-b"})
+        self.assertEqual(linked, 1)
+        self.assertIn("KNOWN ENTITY", reused)
+
+    def test_old_database_is_migrated_without_losing_published_evidence(self):
+        conn = sqlite3.connect(fr.DB)
+        conn.executescript("""
+        CREATE TABLE tasks(id INTEGER PRIMARY KEY, text TEXT, target INTEGER, required TEXT, types TEXT,
+            page_limit INTEGER, created_at TEXT);
+        CREATE TABLE companies(id INTEGER PRIMARY KEY, task_id INTEGER, name TEXT, norm TEXT, type TEXT, site TEXT,
+            status TEXT DEFAULT 'open', drop_reason TEXT, UNIQUE(task_id,norm));
+        CREATE TABLE pages(task_id INTEGER, url TEXT, company_id INTEGER, title TEXT, text TEXT, method TEXT,
+            problem TEXT, fetched_at TEXT, PRIMARY KEY(task_id,url));
+        CREATE TABLE facts(id INTEGER PRIMARY KEY, task_id INTEGER, company_id INTEGER, field TEXT, value TEXT,
+            url TEXT, quote TEXT, verified INTEGER, note TEXT, created_at TEXT);
+        CREATE TABLE visits(task_id INTEGER, company_id INTEGER, url TEXT, PRIMARY KEY(task_id,company_id,url));
+        INSERT INTO pages VALUES(1,'https://legacy.example',1,'T','Legacy phone +7 999 111-22-33','http','','2025-01-01');
+        INSERT INTO facts VALUES(1,1,1,'phone','+7 999 111-22-33','https://legacy.example',
+            'phone +7 999 111-22-33',1,'','2025-01-01');
+        """)
+        conn.commit(); conn.close()
+        upgraded = fr.connect()
+        fact = upgraded.execute("SELECT quote_verified,ownership_verified,scope,snapshot_id FROM facts").fetchone()
+        page = upgraded.execute("SELECT snapshot_id FROM pages").fetchone()
+        upgraded.close()
+        self.assertEqual(tuple(fact[:3]), (1, 1, "legacy"))
+        self.assertEqual(page[0], fact[3])
 
 
 if __name__ == "__main__":

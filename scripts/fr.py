@@ -21,6 +21,7 @@ Run `fr.py help` for the commands. Output is plain text for the agent.
 import argparse
 import contextlib
 import csv
+import hashlib
 import http.client
 import ipaddress
 import socket
@@ -74,7 +75,7 @@ SHEETS_API = "https://sheets.googleapis.com/v4/spreadsheets"
 SHEET_ID_RE = re.compile(r"/spreadsheets/d/([A-Za-z0-9_-]{20,})|^([A-Za-z0-9_-]{30,})$")
 CELL_LIMIT = 49000
 OUTPUTS = ("xlsx", "csv", "sheets")
-VERSION = "3.0.0"
+VERSION = "3.1.0"
 PAGE_LIMIT_DEFAULT = 10
 DIRECT_TRIES_DEFAULT = 4
 SHOW_CHARS = 5000
@@ -85,11 +86,14 @@ CHALLENGE = re.compile(
     r"captcha|подтвердите,? что вы|доступ ограничен|access denied", re.I)
 PHONE_RE = re.compile(r"(?:\+7|8)[\s\-(]*\d{3}[\s\-)]*\d{3}[\s\-]*\d{2}[\s\-]*\d{2}|\(\d{3,5}\)\s*\d{2,3}[\s\-]\d{2}[\s\-]\d{2}")
 EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+PHONE_TOKEN_RE = re.compile(
+    r"(?<!\d)(?:\+?\d[\s().\-]*){6,15}(?:\s*(?:доб\.?|добавочный|ext\.?)\s*\d{1,6})?(?!\d)", re.I)
 CONTACT_LINK = re.compile(r"контакт|свяж|реквизит|о компании|о нас|об организации|структур|филиал|подраздел|"
                           r"contact|about|requisites|branch|kontakt|rekvizit", re.I)
 
 
 OPEN = []
+FETCH_FINAL_URL = ""
 
 
 DIRECTORY_HOST = re.compile(
@@ -224,16 +228,55 @@ def connect():
     CREATE TABLE IF NOT EXISTS facts(id INTEGER PRIMARY KEY, task_id INTEGER, company_id INTEGER, field TEXT, value TEXT,
         url TEXT, quote TEXT, verified INTEGER, note TEXT, created_at TEXT);
     CREATE TABLE IF NOT EXISTS visits(task_id INTEGER, company_id INTEGER, url TEXT, PRIMARY KEY(task_id, company_id, url));
+    CREATE TABLE IF NOT EXISTS snapshots(id INTEGER PRIMARY KEY, original_url TEXT, final_url TEXT, title TEXT, text TEXT,
+        method TEXT, problem TEXT, fetched_at TEXT, content_sha256 TEXT,
+        UNIQUE(original_url, content_sha256, problem));
+    CREATE TABLE IF NOT EXISTS activity(id INTEGER PRIMARY KEY, task_id INTEGER, kind TEXT, item_key TEXT,
+        cached INTEGER DEFAULT 0, detail TEXT, created_at TEXT);
+    CREATE TABLE IF NOT EXISTS entities(id INTEGER PRIMARY KEY, identity_key TEXT UNIQUE, name TEXT, type TEXT, site TEXT,
+        operator_id TEXT, identifier TEXT, address TEXT, updated_at TEXT);
     INSERT OR IGNORE INTO visits SELECT task_id, company_id, url FROM pages WHERE company_id IS NOT NULL;
     """)
+    legacy_fact_columns = {row[1] for row in conn.execute("PRAGMA table_info(facts)")}
     for table, column, ddl in (("tasks", "accept_shared", "INTEGER DEFAULT 0"),
                                ("tasks", "direct_tries", f"INTEGER DEFAULT {DIRECT_TRIES_DEFAULT}"),
                                ("tasks", "output", "TEXT DEFAULT 'xlsx'"),
                                ("tasks", "sheet_url", "TEXT DEFAULT ''"),
                                ("tasks", "type_targets", "TEXT DEFAULT '{}'"),
-                               ("companies", "settled", "INTEGER DEFAULT 0")):
+                               ("tasks", "entity_mode", "TEXT DEFAULT 'auto'"),
+                               ("companies", "settled", "INTEGER DEFAULT 0"),
+                               ("companies", "identity_key", "TEXT DEFAULT ''"),
+                               ("companies", "operator_id", "TEXT DEFAULT ''"),
+                               ("companies", "identifier", "TEXT DEFAULT ''"),
+                               ("companies", "address", "TEXT DEFAULT ''"),
+                               ("companies", "identity_status", "TEXT DEFAULT 'claimed'"),
+                               ("companies", "entity_id", "INTEGER"),
+                               ("pages", "snapshot_id", "INTEGER"),
+                               ("facts", "snapshot_id", "INTEGER"),
+                               ("facts", "fragment", "TEXT DEFAULT ''"),
+                               ("facts", "scope", "TEXT DEFAULT ''"),
+                               ("facts", "owner", "TEXT DEFAULT ''"),
+                               ("facts", "quote_verified", "INTEGER DEFAULT 0"),
+                               ("facts", "ownership_verified", "INTEGER DEFAULT 0")):
         if column not in [r[1] for r in conn.execute(f"PRAGMA table_info({table})")]:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+    if "quote_verified" not in legacy_fact_columns:
+        # Preserve already-published results from pre-3.1 databases. New facts
+        # always pass the separate ownership gate; legacy facts are visibly marked.
+        conn.execute("UPDATE facts SET quote_verified=verified, ownership_verified=verified, scope='legacy' WHERE verified=1")
+    # Upgrade old page rows into immutable, cross-task snapshots. Existing task/page
+    # associations stay untouched, so no old evidence is rewritten.
+    for page in conn.execute("SELECT rowid,* FROM pages WHERE snapshot_id IS NULL AND text<>''").fetchall():
+        digest = hashlib.sha256(page["text"].encode("utf-8")).hexdigest()
+        conn.execute("INSERT OR IGNORE INTO snapshots(original_url,final_url,title,text,method,problem,fetched_at,content_sha256) "
+                     "VALUES(?,?,?,?,?,?,?,?)", (page["url"], page["url"], page["title"], page["text"], page["method"],
+                                                  page["problem"], page["fetched_at"], digest))
+        snapshot_id = conn.execute("SELECT id FROM snapshots WHERE original_url=? AND content_sha256=? AND problem=?",
+                                   (page["url"], digest, page["problem"])).fetchone()[0]
+        conn.execute("UPDATE pages SET snapshot_id=? WHERE rowid=?", (snapshot_id, page["rowid"]))
+    conn.execute("UPDATE facts SET snapshot_id=(SELECT p.snapshot_id FROM pages p WHERE p.task_id=facts.task_id "
+                 "AND p.url=facts.url) WHERE snapshot_id IS NULL")
+    conn.commit()
     return conn
 
 
@@ -416,6 +459,7 @@ class _PinnedHTTPS(http.client.HTTPSConnection):
 
 def fetch_direct(url, timeout=25, hops=5):
     """Direct fetch pinned to the public address validated for every redirect target."""
+    global FETCH_FINAL_URL
     for _ in range(hops):
         addresses = check_public_url(url)
         if not addresses:
@@ -435,6 +479,7 @@ def fetch_direct(url, timeout=25, hops=5):
             if response.status >= 400:
                 raise urllib.error.HTTPError(url, response.status, response.reason, response.headers, None)
             charset = response.headers.get_content_charset() or "utf-8"
+            FETCH_FINAL_URL = url
             return response.read(3_000_000).decode(charset, "replace"), charset
         finally:
             connection.close()
@@ -442,6 +487,7 @@ def fetch_direct(url, timeout=25, hops=5):
 
 
 def fetch_via_proxy(url, proxy, timeout=30, hops=5):
+    global FETCH_FINAL_URL
     for _ in range(hops):
         check_public_url(url)
         parts = urlsplit(url)
@@ -458,6 +504,7 @@ def fetch_via_proxy(url, proxy, timeout=30, hops=5):
             if response.status >= 400:
                 raise urllib.error.HTTPError(url, response.status, response.reason, response.headers, None)
             charset = response.headers.get_content_charset() or "utf-8"
+            FETCH_FINAL_URL = url
             return response.read(3_000_000).decode(charset, "replace"), charset
         finally:
             connection.close()
@@ -525,6 +572,23 @@ def interesting(text):
 
 
 # ------------------------------------------------------------------- commands
+def object_identity_key(name, site="", identifier="", operator_id="", address="", mode="auto", external_key=""):
+    """A stable key only when the caller supplied enough object-level context.
+
+    Names and domains remain discovery signals. A legal identifier is strongest;
+    a branch needs both its operator and address. The fallback is deliberately
+    scoped to the complete claim so two same-name objects are not silently merged.
+    """
+    if norm(external_key):
+        return "external:" + norm(external_key)
+    if norm(identifier):
+        return "identifier:" + norm(identifier)
+    if norm(operator_id) and norm(address):
+        return "branch:" + norm(operator_id) + "|" + norm(address)
+    claim = "|".join((mode, norm(name), ev_host(site), norm(address)))
+    return "claim:" + hashlib.sha256(claim.encode("utf-8")).hexdigest()[:20]
+
+
 def cmd_new(a):
     conn = connect()
     required = [x.strip() for x in a.required.split(",") if x.strip()]
@@ -551,36 +615,90 @@ def cmd_new(a):
             die(f"SHEETS ACCESS PROBLEM: {message}. The task was NOT created. Tell the user exactly this, wait until they "
                 f"fix the access (share the table with the service account from `fr.py sheets-info` as Editor), then run this command again.")
         print(f"SHEETS OK: {message}")
-    cur = conn.execute("INSERT INTO tasks(text,target,required,types,page_limit,created_at,accept_shared,direct_tries,output,sheet_url,type_targets) "
-                       "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+    cur = conn.execute("INSERT INTO tasks(text,target,required,types,page_limit,created_at,accept_shared,direct_tries,output,sheet_url,type_targets,entity_mode) "
+                       "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                        (a.text, a.target, json.dumps(required, ensure_ascii=False), json.dumps(types, ensure_ascii=False),
                          a.page_limit, now(), 1 if a.accept_shared else 0, a.direct_tries, a.output, a.sheet_url or "",
-                         json.dumps(type_targets, ensure_ascii=False)))
+                          json.dumps(type_targets, ensure_ascii=False), a.entity_mode))
     conn.commit()
     print(f"TASK {cur.lastrowid} created: target={a.target}, required={required}, types={types}, type targets={type_targets}, "
           f"page limit per company={a.page_limit}, shared contacts "
           + (f"ACCEPTED as a fallback after {a.direct_tries} pages / `settle`" if a.accept_shared else "NOT accepted: every object needs its own contact")
-          + f"; result goes to: {a.output}" + (f" ({a.sheet_url})" if a.output == "sheets" else ""))
+          + f"; entity mode={a.entity_mode}; result goes to: {a.output}" + (f" ({a.sheet_url})" if a.output == "sheets" else ""))
 
 
 def cmd_add(a):
     conn = connect()
-    task_row(conn, a.task)
-    key = norm(re.sub(r"\b(ооо|оао|пао|ао|зао|нпо|нпп|пк|тд|llc|ltd|inc)\b", "", norm(a.name))).strip(" \"«»'.,")
-    row = conn.execute("SELECT id FROM companies WHERE task_id=? AND norm=?", (a.task, key)).fetchone()
+    task = task_row(conn, a.task)
+    base = norm(re.sub(r"\b(ооо|оао|пао|ао|зао|нпо|нпп|пк|тд|llc|ltd|inc)\b", "", norm(a.name))).strip(" \"«»'.,")
+    identity = object_identity_key(a.name, a.site, a.identifier, a.operator_id, a.address, task["entity_mode"], a.entity_key)
+    strong_identity = bool(a.entity_key or a.identifier or (a.operator_id and a.address))
+    semantic_identity = bool(a.identifier or (a.operator_id and a.address))
+    entity_id = None
+    if semantic_identity:
+        known = conn.execute("SELECT * FROM entities WHERE identity_key=?", (identity,)).fetchone()
+        if known:
+            entity_id = known["id"]
+            print(f"KNOWN ENTITY {entity_id}: reused identity across campaigns; this task will verify it against its own criteria")
+        else:
+            entity_id = conn.execute(
+                "INSERT INTO entities(identity_key,name,type,site,operator_id,identifier,address,updated_at) VALUES(?,?,?,?,?,?,?,?)",
+                (identity, a.name.strip(), a.type or "", a.site or "", a.operator_id or "", a.identifier or "",
+                 a.address or "", now())).lastrowid
+    row = (conn.execute("SELECT * FROM companies WHERE task_id=? AND identity_key=?", (a.task, identity)).fetchone()
+           if strong_identity else None)
     if row:
-        conn.execute("UPDATE companies SET type=COALESCE(NULLIF(?,''),type), site=COALESCE(NULLIF(?,''),site) WHERE id=?",
-                     (a.type or "", a.site or "", row["id"]))
+        conflicts = [field for field, value in (("type", a.type), ("site", a.site), ("address", a.address),
+                                                ("operator_id", a.operator_id), ("identifier", a.identifier))
+                     if value and row[field] and norm(value) != norm(row[field])]
+        if conflicts:
+            conn.execute("UPDATE companies SET identity_status='review' WHERE id=?", (row["id"],))
+            conn.commit()
+            print(f"IDENTITY REVIEW: company {row['id']} has conflicting {', '.join(conflicts)}; existing values were NOT overwritten")
+            return
+        conn.execute("UPDATE companies SET type=COALESCE(NULLIF(type,''),?), site=COALESCE(NULLIF(site,''),?), "
+                     "address=COALESCE(NULLIF(address,''),?), operator_id=COALESCE(NULLIF(operator_id,''),?), "
+                     "identifier=COALESCE(NULLIF(identifier,''),?), entity_id=COALESCE(entity_id,?) WHERE id=?",
+                     (a.type or "", a.site or "", a.address or "", a.operator_id or "", a.identifier or "", entity_id, row["id"]))
         conn.commit()
-        print(f"COMPANY {row['id']} already known (updated type/site)")
+        print(f"COMPANY {row['id']} already known by the same identity key (filled empty fields only)")
         return
-    cur = conn.execute("INSERT INTO companies(task_id,name,norm,type,site) VALUES(?,?,?,?,?)",
-                       (a.task, a.name.strip(), key, a.type or "", a.site or ""))
+    same_name = conn.execute("SELECT id FROM companies WHERE task_id=? AND (norm=? OR norm LIKE ?)",
+                             (a.task, base, base + "|%" )).fetchall()
+    if not strong_identity:
+        identity += ":" + str(len(same_name) + 1)
+    key = base if not same_name else base + "|" + identity.rsplit(":", 1)[-1][:12]
+    identity_status = "review" if same_name and not strong_identity else "claimed"
+    cur = conn.execute("INSERT INTO companies(task_id,name,norm,type,site,identity_key,operator_id,identifier,address,identity_status,entity_id) "
+                       "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                       (a.task, a.name.strip(), key, a.type or "", a.site or "", identity, a.operator_id or "",
+                        a.identifier or "", a.address or "", identity_status, entity_id))
     conn.commit()
     print(f"COMPANY {cur.lastrowid} added: {a.name.strip()} [{a.type or '-'}]")
+    if same_name and not strong_identity:
+        conn.execute("UPDATE companies SET identity_status='review' WHERE task_id=? AND (norm=? OR norm LIKE ?)",
+                     (a.task, base, base + "|%"))
+        conn.commit()
+        print("IDENTITY REVIEW: name/domain are candidate signals only. The object was kept separate; use --entity-key for a "
+              "stable import key, or add a verified identifier / operator+address before merging.")
+
+
+def cmd_known(a):
+    """Read-only discovery of semantically identified entities from earlier campaigns."""
+    conn = connect()
+    needle = "%" + norm(a.query) + "%"
+    rows = conn.execute("SELECT * FROM entities WHERE lower(name) LIKE ? OR lower(identifier) LIKE ? OR lower(address) LIKE ? "
+                        "ORDER BY updated_at DESC LIMIT ?", (needle, needle, needle, a.limit)).fetchall()
+    if not rows:
+        print("no known entities with a verified cross-campaign identity")
+        return
+    for row in rows:
+        print(f"ENTITY {row['id']}: {row['name']} | {row['type'] or '-'} | {row['site'] or '-'} | "
+              f"identifier={row['identifier'] or '-'} operator={row['operator_id'] or '-'} address={row['address'] or '-'}")
 
 
 def cmd_read(a):
+    global FETCH_FINAL_URL
     conn = connect()
     task = task_row(conn, a.task)
     url = a.url.strip()
@@ -601,11 +719,32 @@ def cmd_read(a):
         conn.execute("INSERT OR IGNORE INTO visits VALUES(?,?,?)", (a.task, company_id, url))
         conn.commit()
     row = conn.execute("SELECT * FROM pages WHERE task_id=? AND url=?", (a.task, url)).fetchone()
-    if row is None:
+    if row is None and not a.refresh:
+        cached = conn.execute("SELECT * FROM snapshots WHERE original_url=? AND problem='' ORDER BY id DESC LIMIT 1",
+                              (url,)).fetchone()
+        if cached:
+            conn.execute("INSERT INTO pages(task_id,url,company_id,title,text,method,problem,fetched_at,snapshot_id) "
+                         "VALUES(?,?,?,?,?,?,?,?,?)", (a.task, url, company_id, cached["title"], cached["text"],
+                                                       "cache:" + cached["method"], "", cached["fetched_at"], cached["id"]))
+            conn.execute("INSERT INTO activity(task_id,kind,item_key,cached,detail,created_at) VALUES(?,?,?,?,?,?)",
+                         (a.task, "read", url, 1, f"snapshot {cached['id']}", now()))
+            conn.commit()
+            row = conn.execute("SELECT * FROM pages WHERE task_id=? AND url=?", (a.task, url)).fetchone()
+    if row is None or a.refresh:
+        FETCH_FINAL_URL = ""
         try:
             title, text, method = fetch_page(url)
         except RuntimeError as error:
-            conn.execute("INSERT OR REPLACE INTO pages VALUES(?,?,?,?,?,?,?,?)", (a.task, url, company_id, "", "", "none", str(error)[:300], now()))
+            problem = str(error)[:300]
+            digest = hashlib.sha256(problem.encode("utf-8")).hexdigest()
+            conn.execute("INSERT OR IGNORE INTO snapshots(original_url,final_url,title,text,method,problem,fetched_at,content_sha256) "
+                         "VALUES(?,?,?,?,?,?,?,?)", (url, FETCH_FINAL_URL or url, "", "", "none", problem, now(), digest))
+            snapshot_id = conn.execute("SELECT id FROM snapshots WHERE original_url=? AND content_sha256=? AND problem=?",
+                                       (url, digest, problem)).fetchone()[0]
+            conn.execute("INSERT OR REPLACE INTO pages(task_id,url,company_id,title,text,method,problem,fetched_at,snapshot_id) "
+                         "VALUES(?,?,?,?,?,?,?,?,?)", (a.task, url, company_id, "", "", "none", problem, now(), snapshot_id))
+            conn.execute("INSERT INTO activity(task_id,kind,item_key,cached,detail,created_at) VALUES(?,?,?,?,?,?)",
+                         (a.task, "read", url, 0, problem, now()))
             conn.commit()
             print(f"UNREADABLE: {url} ({error})")
             return
@@ -614,8 +753,20 @@ def cmd_read(a):
             problem = "access_challenge"
         elif len(text.strip()) < 80:
             problem = "insufficient_content"
-        conn.execute("INSERT OR REPLACE INTO pages VALUES(?,?,?,?,?,?,?,?)",
-                     (a.task, url, company_id, title[:300], text[:MAX_STORED_CHARS], method, problem, now()))
+        final_url = FETCH_FINAL_URL or url
+        if ev_host(final_url) != ev_host(url):
+            problem = f"redirected_to_other_domain:{final_url}"
+        stored = text[:MAX_STORED_CHARS]
+        digest = hashlib.sha256(stored.encode("utf-8")).hexdigest()
+        conn.execute("INSERT OR IGNORE INTO snapshots(original_url,final_url,title,text,method,problem,fetched_at,content_sha256) "
+                     "VALUES(?,?,?,?,?,?,?,?)", (url, final_url, title[:300], stored, method, problem, now(), digest))
+        snapshot_id = conn.execute("SELECT id FROM snapshots WHERE original_url=? AND content_sha256=? AND problem=?",
+                                   (url, digest, problem)).fetchone()[0]
+        conn.execute("INSERT OR REPLACE INTO pages(task_id,url,company_id,title,text,method,problem,fetched_at,snapshot_id) "
+                     "VALUES(?,?,?,?,?,?,?,?,?)",
+                     (a.task, url, company_id, title[:300], stored, method, problem, now(), snapshot_id))
+        conn.execute("INSERT INTO activity(task_id,kind,item_key,cached,detail,created_at) VALUES(?,?,?,?,?,?)",
+                     (a.task, "read", url, 0, f"snapshot {snapshot_id}", now()))
         conn.commit()
         row = conn.execute("SELECT * FROM pages WHERE task_id=? AND url=?", (a.task, url)).fetchone()
     if row["problem"]:
@@ -623,7 +774,7 @@ def cmd_read(a):
         print(f"PAGE PROBLEM: {row['problem']} for {url}.{extra} Skip this page.")
         return
     phones, emails = interesting(row["text"])
-    print(f"PAGE OK ({row['method']}, {len(row['text'])} chars): {row['title']}\nURL: {url}")
+    print(f"PAGE OK ({row['method']}, {len(row['text'])} chars, snapshot {row['snapshot_id']}): {row['title']}\nURL: {url}")
     if not company_id:
         print("NOTE: no --company given, this page does not count against any company's page limit.")
     print("phone-like strings on the page:", phones or "none")
@@ -670,10 +821,14 @@ def verified_quote(conn, task_id, url, quote, value, field, company=None):
         return 0, "page was not read successfully with `read`"
     if not norm(quote) or norm(quote) not in norm(row["text"]):
         return 0, "quote does not occur in the stored text of that page"
-    if field in ("phone", "tel", "телефон") and (len(digits(value)) < 5 or digits(value) not in digits(quote)):
-        return 0, "quote does not contain this phone number"
-    if field in ("email", "e-mail", "почта") and norm(value) not in norm(quote):
-        return 0, "quote does not contain this e-mail"
+    if field in ("phone", "tel", "телефон"):
+        tokens = {digits(match.group()) for match in PHONE_TOKEN_RE.finditer(quote)}
+        if len(digits(value)) < 5 or digits(value) not in tokens:
+            return 0, "quote does not contain this phone as one complete phone token"
+    if field in ("email", "e-mail", "почта"):
+        tokens = {norm(item) for item in EMAIL_RE.findall(quote)}
+        if norm(value) not in tokens:
+            return 0, "quote does not contain this exact e-mail address"
     if field in ("phone", "tel", "телефон", "email", "e-mail", "почта") and archive_stale(url):
         return 0, f"the archived snapshot is older than {ARCHIVE_MAX_AGE_DAYS // 365} years: contacts may be outdated"
     if field == "website":
@@ -691,6 +846,64 @@ def verified_quote(conn, task_id, url, quote, value, field, company=None):
     return 1, ""
 
 
+def quote_context(text, quote, radius=350):
+    """A short exact window around a quote, used only when the caller did not provide the object card."""
+    start = norm(text).find(norm(quote))
+    if start < 0:
+        return ""
+    # norm() changes whitespace length. Find by the first significant part in the original text instead.
+    needle = " ".join(str(quote).split())
+    raw = " ".join(str(text).split())
+    position = raw.casefold().find(needle.casefold())
+    return raw[max(0, position - radius): position + len(needle) + radius] if position >= 0 else ""
+
+
+def contact_ownership(conn, task_id, company, url, quote, fragment, scope, owner):
+    """Verify the model's semantic ownership claim against one stored object block.
+
+    The model chooses the block and scope. Python independently checks that the exact
+    block exists, contains the contact quote, and also contains object identity evidence.
+    A page-wide/header/footer/parent contact never becomes an object's direct contact.
+    """
+    page = conn.execute("SELECT text,snapshot_id FROM pages WHERE task_id=? AND url=?", (task_id, url)).fetchone()
+    if not page:
+        return 0, "page was not read successfully with `read`"
+    if scope not in ("object", "branch"):
+        return 0, f"contact scope is {scope or 'unknown'}, not a specific object/branch card"
+    fragment = fragment or quote_context(page["text"], quote)
+    if not fragment or norm(fragment) not in norm(page["text"]):
+        return 0, "object fragment does not occur in the stored snapshot"
+    if norm(quote) not in norm(fragment):
+        return 0, "contact quote is outside the supplied object fragment"
+    if owner and norm(owner) == norm(company["name"]) and norm(owner) in norm(fragment):
+        return 1, ""
+    identity = conn.execute(
+        "SELECT field,quote,value FROM facts WHERE company_id=? AND url=? AND verified=1 "
+        "AND field IN ('name','address','identifier','operator_id','branch_id') ORDER BY id",
+        (company["id"], url)).fetchall()
+    bound = [fact for fact in identity if norm(fact["quote"]) and norm(fact["quote"]) in norm(fragment)]
+    if not bound:
+        # A dedicated card can itself carry the identity. Require more than a
+        # branch number: all numbers plus either two name words or one distinctive
+        # long word must occur in the same fragment.
+        name_words = [word for word in re.findall(r"[a-zа-яё]{3,}|\d+", norm(company["name"]))
+                      if word not in {"ооо", "оао", "пао", "ао", "llc", "ltd", "компания"}]
+        numbers = [word for word in name_words if word.isdigit()]
+        words = [word for word in name_words if not word.isdigit()]
+        present = [word for word in words if word in norm(fragment)]
+        number_ok = not numbers or all(number in re.findall(r"\d+", norm(fragment)) for number in numbers)
+        word_ok = (bool(numbers) and bool(present)) or len(set(present)) >= 2 or any(len(word) >= 8 for word in present)
+        if number_ok and word_ok:
+            return 1, ""
+        return 0, "the same object fragment has no verified name/address/identifier evidence for this object"
+    # A matching branch number alone is deliberately insufficient.
+    meaningful = [fact for fact in bound if fact["field"] != "name" or
+                  any(len(token) >= 4 and not token.isdigit() for token in re.findall(r"\w+", norm(fact["value"])))]
+    if not meaningful:
+        return 0, "identity evidence contains only a number; operator/address/identifier is required"
+    return 1, ""
+
+
 def cmd_fact(a):
     conn = connect()
     task_row(conn, a.task)
@@ -698,19 +911,88 @@ def cmd_fact(a):
     if not company:
         die("unknown company")
     field = a.field.lower()
-    ok, why = verified_quote(conn, a.task, a.url, a.quote, a.value, field, company)
+    quote_ok, why = verified_quote(conn, a.task, a.url, a.quote, a.value, field, company)
+    ownership_ok = 1
+    fragment = a.fragment or ""
+    if quote_ok and field in ("phone", "tel", "телефон", "email", "e-mail", "почта"):
+        ownership_ok, ownership_why = contact_ownership(conn, a.task, company, a.url, a.quote, fragment, a.scope, a.owner)
+        if not ownership_ok:
+            why = ownership_why
+    # `verified` retains its historic meaning: the source quote is real. Direct
+    # ownership is a separate gate and is never inferred from quote existence.
+    ok = int(bool(quote_ok))
+    page = conn.execute("SELECT snapshot_id FROM pages WHERE task_id=? AND url=?", (a.task, a.url)).fetchone()
+    snapshot_id = page["snapshot_id"] if page else None
     if ok and field == "website" and not company["site"]:
         conn.execute("UPDATE companies SET site=? WHERE id=?", (a.value, a.company))
-    conn.execute("INSERT INTO facts(task_id,company_id,field,value,url,quote,verified,note,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
-                 (a.task, a.company, field, a.value.strip(), a.url, a.quote.strip(), ok, why, now()))
+    conn.execute("INSERT INTO facts(task_id,company_id,field,value,url,quote,verified,note,created_at,snapshot_id,fragment,scope,owner,quote_verified,ownership_verified) "
+                 "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                 (a.task, a.company, field, a.value.strip(), a.url, a.quote.strip(), ok, why, now(), snapshot_id,
+                  fragment.strip(), a.scope, a.owner.strip(), quote_ok, ownership_ok))
     conn.commit()
-    print("FACT stored, VERIFIED quote." if ok else f"FACT stored but NOT verified: {why}. It will not count.")
-    if ok and field in CONTACT_FIELDS:
+    if not quote_ok:
+        print(f"FACT stored but NOT verified: {why}. It will not count.")
+    elif field in ("phone", "tel", "телефон", "email", "e-mail", "почта") and not ownership_ok:
+        print(f"FACT stored, quote VERIFIED but ownership NOT verified: {why}. It cannot count as this object's own contact.")
+    else:
+        print("FACT stored, VERIFIED quote and object binding.")
+    if quote_ok and field in CONTACT_FIELDS:
         sharers = other_sharers(conn, a.task, a.company, field, a.value)
         if sharers:
             names = ", ".join(f"#{i}" for i in sharers[:5])
             print(f"NOTE: the same {field} is already used by {names}: it is a SHARED contact (operator / parent), not the object's own. "
                   f"Look for this object's own {field} (its page, branch/plant card, `fr.py links`).")
+
+
+def excerpt(text, quote, radius=140):
+    raw = " ".join(str(text or "").split())
+    needle = " ".join(str(quote or "").split())
+    position = raw.casefold().find(needle.casefold())
+    if position < 0:
+        return raw[: radius * 2]
+    return raw[max(0, position - radius): position + len(needle) + radius]
+
+
+def cmd_review_pack(a):
+    """Evidence cards from immutable snapshots; no network calls and no database writes."""
+    conn = connect()
+    task_row(conn, a.task)
+    params = [a.task]
+    where = "f.task_id=?"
+    if a.company:
+        where += " AND f.company_id=?"
+        params.append(a.company)
+    pages = conn.execute("SELECT p.*,s.final_url,s.content_sha256 FROM pages p LEFT JOIN snapshots s ON s.id=p.snapshot_id "
+                         "WHERE p.task_id=?" + (" AND p.company_id=?" if a.company else "") + " ORDER BY p.url",
+                         ([a.task, a.company] if a.company else [a.task])).fetchall()
+    for page in pages:
+        state = "OK" if not page["problem"] else "PROBLEM: " + page["problem"]
+        print(f"PAGE {state}: {page['url']} -> {page['final_url'] or page['url']} | snapshot={page['snapshot_id']} "
+              f"sha256={(page['content_sha256'] or '-')[:16]}")
+    rows = conn.execute(
+        "SELECT f.*,c.name,s.final_url,s.content_sha256,s.fetched_at,s.text snapshot_text "
+        "FROM facts f JOIN companies c ON c.id=f.company_id "
+        "LEFT JOIN snapshots s ON s.id=f.snapshot_id WHERE " + where + " ORDER BY f.company_id,f.id", params).fetchall()
+    if not rows:
+        print("REVIEW PACK: no facts")
+        return
+    current = None
+    for fact in rows:
+        if current != fact["company_id"]:
+            current = fact["company_id"]
+            print(f"\nOBJECT #{current}: {fact['name']}")
+        scope = fact["scope"] or ("object" if fact["field"] not in ("phone", "email") else "unknown")
+        contact = fact["field"] in ("phone", "tel", "телефон", "email", "e-mail", "почта")
+        if fact["quote_verified"] and (not contact or fact["ownership_verified"]):
+            verdict = "VERIFIED"
+        elif fact["quote_verified"]:
+            verdict = "QUOTE VERIFIED / OWNERSHIP REVIEW: " + (fact["note"] or "not bound to object")
+        else:
+            verdict = "REVIEW: " + (fact["note"] or "not verified")
+        print(f"- {fact['field']}={fact['value']} | {verdict} | scope={scope}")
+        print(f"  source: {fact['url']} -> {fact['final_url'] or fact['url']} | snapshot={fact['snapshot_id']} "
+              f"sha256={(fact['content_sha256'] or '-')[:16]} fetched={fact['fetched_at'] or '-'}")
+        print("  excerpt:", excerpt(fact["snapshot_text"], fact["fragment"] or fact["quote"]))
 
 
 # ----------------------------------------------------------------- evaluation
@@ -742,14 +1024,18 @@ def accepted_contact_groups(conn, task, company, field, groups=None):
         values.setdefault(value_key(field, fact["value"]), []).append(fact)
     accepted = []
     for key, items in values.items():
+        direct_items = [item for item in items if item["ownership_verified"]]
         official = bool(site_host and any(
             same_site(ev_host(f["url"]), site_host)
             and (not is_directory(f["url"]) or any(same_site(site_host, h) for h in mail_hosts))
-            for f in items))
-        independent = len({source_group(ev_host(f["url"])) for f in items}) >= 2
-        if not (official or independent):
-            continue
+            for f in direct_items))
+        independent = len({source_group(ev_host(f["url"])) for f in direct_items}) >= 2
         others = sorted(groups.get((field, key), set()) - {company["id"]})
+        # An unbound operator/parent contact is useful only as an explicitly
+        # shared fallback and only when another object independently carries it.
+        shared_candidate = bool(others and items and not direct_items)
+        if not (official or independent or shared_candidate):
+            continue
         accepted.append((items, others, official))
     accepted.sort(key=lambda row: (bool(row[1]), not row[2], row[0][0]["id"]))
     return accepted
@@ -851,6 +1137,7 @@ def cmd_status(a):
     for c, state, pages, kind in rows:
         missing = missing_text(task, state) if kind != "dropped" and kind != "confirmed" else []
         print(f" #{c['id']} [{labels[kind]}] {c['name']} | {c['type'] or '-'} | site={c['site'] or '-'} | pages={pages}"
+              + (" | IDENTITY-REVIEW" if c["identity_status"] == "review" else "")
               + (f" | {'; '.join(missing)}" if missing else "")
               + (f" | dropped: {c['drop_reason']}" if kind == "dropped" else ""))
     pending = [r for r in rows if r[3] == "shared_pending"]
@@ -1030,9 +1317,13 @@ def export_tables(task_id):
         bad.append([c["name"], c["type"], c["site"],
                     {"dropped": "отсеяно", "shared_pending": "только общий контакт", "open": "не завершено"}[kind],
                     c["drop_reason"] or "; ".join(missing_text(task, state)), pages])
-    evid = [["Компания", "Поле", "Значение", "Источник", "Цитата со страницы", "Цитата найдена на странице"]]
+    evid = [["Компания", "Поле", "Значение", "Источник", "Цитата со страницы", "Цитата найдена на странице",
+             "Область контакта", "Принадлежность объекту", "Снимок"]]
     for f in conn.execute("SELECT f.*, c.name FROM facts f JOIN companies c ON c.id=f.company_id WHERE f.task_id=? ORDER BY f.id", (task_id,)):
-        evid.append([f["name"], f["field"], f["value"], f["url"], f["quote"], "да" if f["verified"] else "НЕТ: " + (f["note"] or "")])
+        evid.append([f["name"], f["field"], f["value"], f["url"], f["quote"],
+                     "да" if f["quote_verified"] else "НЕТ: " + (f["note"] or ""), f["scope"] or "-",
+                     "да" if f["ownership_verified"] else "нет: " + (f["note"] or "не связано с объектом"),
+                     f["snapshot_id"] or "-"])
     direct = sum(1 for r in rows if r[3] == "confirmed")
     summary = [["Показатель", "Значение"], ["Задача", task["text"]], ["Нужно объектов", task["target"]],
                ["Подтверждено", len(ok_rows)], ["из них с собственными контактами", direct],
@@ -1613,6 +1904,8 @@ def build_parser():
     sub = p.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("new"); s.add_argument("text"); s.add_argument("--target", type=int, required=True)
     s.add_argument("--required", default="name,type,phone"); s.add_argument("--types", default="")
+    s.add_argument("--entity-mode", choices=("auto", "company", "branch"), default="auto",
+                   help="what one result row represents; branch mode requires operator/address evidence")
     s.add_argument("--type-targets", default="", help="exact quotas, e.g. 'ТЭЦ=10,ПМЭС=10'")
     s.add_argument("--page-limit", type=int, default=PAGE_LIMIT_DEFAULT)
     s.add_argument("--accept-shared", action="store_true", help="a shared (operator) contact may be accepted as a flagged fallback")
@@ -1620,15 +1913,27 @@ def build_parser():
     s.add_argument("--output", choices=OUTPUTS, default="xlsx", help="where the result goes: xlsx, csv or sheets")
     s.add_argument("--sheet-url", default="", help="link to the user's Google table (for --output sheets)"); s.set_defaults(fn=cmd_new)
     s = sub.add_parser("add"); s.add_argument("task", type=int); s.add_argument("name"); s.add_argument("--type", default="")
-    s.add_argument("--site", default=""); s.set_defaults(fn=cmd_add)
+    s.add_argument("--site", default=""); s.add_argument("--identifier", default="")
+    s.add_argument("--operator-id", default=""); s.add_argument("--address", default="")
+    s.add_argument("--entity-key", default="", help="stable source/card ID for idempotent imports; not a semantic name match")
+    s.set_defaults(fn=cmd_add)
+    s = sub.add_parser("known", help="find semantically identified entities from earlier campaigns")
+    s.add_argument("query"); s.add_argument("--limit", type=int, default=10); s.set_defaults(fn=cmd_known)
     s = sub.add_parser("read"); s.add_argument("task", type=int); s.add_argument("url"); s.add_argument("--company", type=int)
-    s.add_argument("--chars", type=int, default=SHOW_CHARS); s.set_defaults(fn=cmd_read)
+    s.add_argument("--chars", type=int, default=SHOW_CHARS); s.add_argument("--refresh", action="store_true",
+                   help="download again and create a new immutable snapshot instead of reusing the cache"); s.set_defaults(fn=cmd_read)
     s = sub.add_parser("find"); s.add_argument("task", type=int); s.add_argument("url"); s.add_argument("word")
     s.add_argument("--max", type=int, default=5); s.set_defaults(fn=cmd_find)
     s = sub.add_parser("links"); s.add_argument("url"); s.add_argument("--max", type=int, default=15); s.set_defaults(fn=cmd_links)
     s = sub.add_parser("fact"); s.add_argument("task", type=int); s.add_argument("company", type=int)
     s.add_argument("--field", required=True); s.add_argument("--value", required=True); s.add_argument("--url", required=True)
-    s.add_argument("--quote", required=True); s.set_defaults(fn=cmd_fact)
+    s.add_argument("--quote", required=True); s.add_argument("--fragment", default="",
+                   help="exact object/card fragment containing both identity and the contact")
+    s.add_argument("--scope", choices=("object", "branch", "parent", "header", "footer", "page", "unknown"), default="object")
+    s.add_argument("--owner", default="", help="semantic owner claimed by the model; must be supported by the fragment")
+    s.set_defaults(fn=cmd_fact)
+    s = sub.add_parser("review-pack", help="show evidence cards from saved snapshots without network access")
+    s.add_argument("task", type=int); s.add_argument("--company", type=int); s.set_defaults(fn=cmd_review_pack)
     for name, fn in (("status", cmd_status), ("summary", cmd_summary)):
         s = sub.add_parser(name); s.add_argument("task", type=int); s.set_defaults(fn=fn)
     s = sub.add_parser("tasks"); s.set_defaults(fn=cmd_tasks)
