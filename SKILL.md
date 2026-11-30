@@ -2,7 +2,7 @@
 name: field-research
 description: Находит заданное количество компаний, предприятий, товаров или других объектов в интернете, проверяет обязательные поля по сохранённым источникам и выгружает результат в XLSX, CSV или Google Sheets. Используй для запросов «найди/собери N объектов» с контактами, критериями или таблицей.
 metadata:
-  version: 3.1.0
+  version: 3.1.1
   author: Universal Data Collector contributors
   platforms: [linux, macos]
   hermes:

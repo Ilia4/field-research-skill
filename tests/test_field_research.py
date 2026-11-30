@@ -75,6 +75,10 @@ class Base(unittest.TestCase):
 
 
 class PortabilityTests(Base):
+    def test_skill_metadata_version_matches_cli(self):
+        skill = Path(__file__).resolve().parents[1] / "SKILL.md"
+        self.assertIn(f"version: {fr.VERSION}", skill.read_text(encoding="utf-8"))
+
     def test_agent_cli_is_found_outside_path(self):
         cli = os.path.join(self.temp.name, "opt", "hermes", ".venv", "bin", "hermes")
         os.makedirs(os.path.dirname(cli), exist_ok=True)
