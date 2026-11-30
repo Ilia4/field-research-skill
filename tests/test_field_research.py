@@ -75,6 +75,19 @@ class Base(unittest.TestCase):
 
 
 class PortabilityTests(Base):
+    def test_agent_cli_is_found_outside_path(self):
+        cli = os.path.join(self.temp.name, "opt", "hermes", ".venv", "bin", "hermes")
+        os.makedirs(os.path.dirname(cli), exist_ok=True)
+        Path(cli).write_text("#!/bin/sh\n", encoding="utf-8")
+        os.chmod(cli, 0o700)
+        with patch.object(fr.shutil, "which", return_value=None):
+            self.assertEqual(fr.resolve_agent_cli("hermes", "", (cli,)), os.path.abspath(cli))
+
+    def test_explicit_missing_agent_cli_is_not_silently_replaced(self):
+        missing = os.path.join(self.temp.name, "missing-hermes")
+        with patch.object(fr.shutil, "which", return_value=None):
+            self.assertEqual(fr.resolve_agent_cli("hermes", missing, ()), os.path.abspath(missing))
+
     def test_doctor_checks_a_portable_install_without_touching_research_rows(self):
         home = os.path.join(self.temp.name, "portable")
         with patch.object(fr, "FR_HOME", home), patch.object(fr, "EXPORTS", os.path.join(home, "exports")), \

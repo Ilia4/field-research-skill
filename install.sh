@@ -10,6 +10,40 @@ WITH_GOOGLE=1
 ASSUME_YES=0
 ADOPT_DATA=0
 
+resolve_agent_cli() {
+  local name="$1" override="${2:-}" candidate
+  local -a candidates=()
+  [[ -n "$override" ]] && candidates+=("$override")
+  candidate="$(command -v "$name" 2>/dev/null || true)"
+  [[ -n "$candidate" ]] && candidates+=("$candidate")
+  if [[ "$name" == hermes ]]; then
+    candidates+=(
+      "${VIRTUAL_ENV:-}/bin/hermes"
+      "$HOME/.local/bin/hermes"
+      "${HERMES_HOME:-$HOME/.hermes}/.venv/bin/hermes"
+      "/opt/hermes/.venv/bin/hermes"
+      "/opt/hermes/bin/hermes"
+    )
+  else
+    candidates+=(
+      "${VIRTUAL_ENV:-}/bin/openclaw"
+      "$HOME/.local/bin/openclaw"
+      "${OPENCLAW_HOME:-$HOME/.openclaw}/bin/openclaw"
+      "/opt/openclaw/bin/openclaw"
+      "/usr/local/bin/openclaw"
+    )
+  fi
+  for candidate in "${candidates[@]}"; do
+    [[ -n "$candidate" && -f "$candidate" && -x "$candidate" ]] || continue
+    (cd -- "$(dirname -- "$candidate")" && printf '%s/%s\n' "$PWD" "$(basename -- "$candidate")")
+    return 0
+  done
+  return 1
+}
+
+HERMES_CLI="$(resolve_agent_cli hermes "${FR_HERMES:-}" || true)"
+OPENCLAW_CLI="$(resolve_agent_cli openclaw "${FR_OPENCLAW:-}" || true)"
+
 usage() {
   cat <<'EOF'
 Usage: ./install.sh [options]
@@ -43,8 +77,8 @@ done
 case "$PLATFORM" in
   auto)
     have_h=0; have_o=0
-    command -v hermes >/dev/null 2>&1 && have_h=1
-    command -v openclaw >/dev/null 2>&1 && have_o=1
+    [[ -n "$HERMES_CLI" ]] && have_h=1
+    [[ -n "$OPENCLAW_CLI" ]] && have_o=1
     if (( have_h + have_o != 1 )); then
       echo "Auto-detection needs exactly one of Hermes/OpenClaw; pass --platform explicitly." >&2
       exit 2
@@ -78,6 +112,13 @@ for file in SKILL.md scripts/fr.py scripts/self_test.py references/verification.
 done
 
 printf 'Platform: %s\nSkill:    %s\nData:     %s\n' "$PLATFORM" "$TARGET_DIR" "$DATA_DIR"
+if [[ "$PLATFORM" == hermes && -n "$HERMES_CLI" ]]; then
+  printf 'Agent CLI: %s\n' "$HERMES_CLI"
+elif [[ "$PLATFORM" == openclaw && -n "$OPENCLAW_CLI" ]]; then
+  printf 'Agent CLI: %s\n' "$OPENCLAW_CLI"
+else
+  echo "Agent CLI was not found in PATH or a supported installation directory; manual collection will still work." >&2
+fi
 if (( ! ASSUME_YES )) && [[ -t 0 ]]; then
   read -r -p "Install field-research? [y/N] " answer
   [[ "$answer" =~ ^[Yy]$ ]] || { echo "Cancelled."; exit 1; }
@@ -136,8 +177,13 @@ config_stage="$CONFIG_DIR/.env.stage.$$"
   printf 'export FR_NOTIFY_FILE=%q\n' "$DATA_DIR/notify.txt"
   printf 'export FR_GOOGLE_SA_FILE=%q\n' "$DATA_DIR/secrets/google-service-account.json"
   printf 'export FR_SHEETS_PYTHON=%q\n' "$VENV/bin/python3"
+  [[ "$PLATFORM" == hermes && -n "$HERMES_CLI" ]] && printf 'export FR_HERMES=%q\n' "$HERMES_CLI"
+  [[ "$PLATFORM" == openclaw && -n "$OPENCLAW_CLI" ]] && printf 'export FR_OPENCLAW=%q\n' "$OPENCLAW_CLI"
   if [[ -f "$CONFIG_FILE" ]]; then
-    grep -Ev '^export FR_(PLATFORM|HOME|DB|EXPORTS|RUN_DIR|NOTIFY_FILE|GOOGLE_SA_FILE|SHEETS_PYTHON)=' "$CONFIG_FILE" || true
+    managed='PLATFORM|HOME|DB|EXPORTS|RUN_DIR|NOTIFY_FILE|GOOGLE_SA_FILE|SHEETS_PYTHON'
+    [[ "$PLATFORM" == hermes && -n "$HERMES_CLI" ]] && managed="$managed|HERMES"
+    [[ "$PLATFORM" == openclaw && -n "$OPENCLAW_CLI" ]] && managed="$managed|OPENCLAW"
+    grep -Ev "^export FR_($managed)=" "$CONFIG_FILE" || true
   fi
 } > "$config_stage"
 chmod 600 "$config_stage" 2>/dev/null || true

@@ -48,6 +48,20 @@ except ImportError:  # not POSIX: tests only
 from urllib.parse import urljoin, urlsplit
 from xml.sax.saxutils import escape
 
+
+def resolve_agent_cli(name, override="", extra_candidates=()):
+    """Find an agent CLI without requiring its virtualenv to be in PATH."""
+    candidates = [override, shutil.which(name), os.path.join(os.path.dirname(sys.executable), name)]
+    candidates.extend(extra_candidates)
+    for candidate in candidates:
+        if not candidate:
+            continue
+        path = os.path.abspath(os.path.expanduser(candidate))
+        if os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return os.path.abspath(os.path.expanduser(override)) if override else ""
+
+
 SKILL_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FR_HOME = os.path.expanduser(os.environ.get(
     "FR_HOME", os.path.join(os.environ.get("XDG_DATA_HOME", os.path.join("~", ".local", "share")), "field-research")))
@@ -57,8 +71,18 @@ AGENT_BROWSER = os.path.expanduser(os.environ.get("FR_AGENT_BROWSER") or shutil.
 BROWSER_PATH_FILE = os.path.expanduser(os.environ.get("FR_BROWSER_PATH_FILE", "/etc/hermes/agent-browser-executable-path"))
 RUN_DIR = os.environ.get("FR_RUN_DIR", os.path.join(os.path.dirname(DB) or ".", "runs"))
 NOTIFY_FILE = os.environ.get("FR_NOTIFY_FILE", os.path.join(os.path.dirname(DB) or ".", "notify.txt"))
-HERMES = os.path.expanduser(os.environ.get("FR_HERMES") or shutil.which("hermes") or "")
-OPENCLAW = os.path.expanduser(os.environ.get("FR_OPENCLAW") or shutil.which("openclaw") or "")
+HERMES = resolve_agent_cli("hermes", os.environ.get("FR_HERMES", ""), (
+    os.path.join(os.path.expanduser(os.environ.get("HERMES_HOME", "~/.hermes")), ".venv", "bin", "hermes"),
+    os.path.expanduser("~/.local/bin/hermes"),
+    "/opt/hermes/.venv/bin/hermes",
+    "/opt/hermes/bin/hermes",
+))
+OPENCLAW = resolve_agent_cli("openclaw", os.environ.get("FR_OPENCLAW", ""), (
+    os.path.expanduser("~/.local/bin/openclaw"),
+    os.path.join(os.path.expanduser(os.environ.get("OPENCLAW_HOME", "~/.openclaw")), "bin", "openclaw"),
+    "/opt/openclaw/bin/openclaw",
+    "/usr/local/bin/openclaw",
+))
 PLATFORM = os.environ.get("FR_PLATFORM", "auto").strip().lower()
 OPENCLAW_AGENT = os.environ.get("FR_OPENCLAW_AGENT", "main").strip()
 OPENCLAW_CHANNEL = os.environ.get("FR_NOTIFY_CHANNEL", "").strip()
@@ -75,7 +99,7 @@ SHEETS_API = "https://sheets.googleapis.com/v4/spreadsheets"
 SHEET_ID_RE = re.compile(r"/spreadsheets/d/([A-Za-z0-9_-]{20,})|^([A-Za-z0-9_-]{30,})$")
 CELL_LIMIT = 49000
 OUTPUTS = ("xlsx", "csv", "sheets")
-VERSION = "3.1.0"
+VERSION = "3.1.1"
 PAGE_LIMIT_DEFAULT = 10
 DIRECT_TRIES_DEFAULT = 4
 SHOW_CHARS = 5000
